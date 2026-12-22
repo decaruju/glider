@@ -7,6 +7,7 @@ license = "MIT"
 readme = "README.md"
 
 [dependencies]
+itoa = "1"
 simdutf8 = { version = "0.1.5", features = ["aarch64_neon"] }
 
 [target.'cfg(unix)'.dependencies]

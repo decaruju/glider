@@ -6,9 +6,13 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::thread;
 
+use crate::json::{segments, write_scalar};
 use crate::split::{self, Cut};
-use crate::tape::Texts;
+use crate::tape::{Texts, Value};
 use crate::{
     Block, Document, Error, ErrorKind, Kind, block, even_offsets, parallel_map,
     parse_bytes_with_threads, stitch, to_text,
@@ -87,6 +91,88 @@ pub unsafe fn parse_file_mapped(
         tapes,
         spans,
     })
+}
+
+/// Writes a value to a file as JSON, with up to `threads` threads. The text is
+/// that of [`Value::to_json`], but only one block per thread is in memory.
+///
+/// Replaces the file if there is one. After an error, what is there is
+/// incomplete.
+pub fn write_file(path: &Path, value: Value, threads: usize) -> io::Result<()> {
+    use std::io::Write;
+
+    let mut file = File::create(path)?;
+    let segments = segments(value);
+    if segments.is_empty() {
+        let mut out = String::new();
+        write_scalar(value, &mut out);
+        return file.write_all(out.as_bytes());
+    }
+    let turns = Mutex::new(Turns {
+        next: 0,
+        stopped: false,
+    });
+    let changed = Condvar::new();
+    let next = AtomicUsize::new(0);
+    let work = || {
+        // Also when this panics, so that no other thread waits forever.
+        let stop = Defer(|| {
+            turns.lock().unwrap_or_else(|e| e.into_inner()).stopped = true;
+            changed.notify_all();
+        });
+        let mut out = String::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(segment) = segments.get(i) else {
+                break;
+            };
+            out.clear();
+            segment.write(&mut out);
+            // One at a time and in order: systems lock a file while writing
+            // to it, so more threads would only get in each other's way.
+            let guard = turns.lock().unwrap();
+            let turn = changed
+                .wait_while(guard, |turn| !turn.stopped && turn.next != i)
+                .unwrap();
+            if turn.stopped {
+                break;
+            }
+            drop(turn);
+            (&file).write_all(out.as_bytes())?;
+            turns.lock().unwrap().next += 1;
+            changed.notify_all();
+        }
+        std::mem::forget(stop);
+        Ok(())
+    };
+    thread::scope(|scope| {
+        let others: Vec<_> = (1..threads.min(segments.len()))
+            .map(|_| scope.spawn(work))
+            .collect();
+        let mut result = work();
+        for other in others {
+            let other = other
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            result = result.and(other);
+        }
+        result
+    })
+}
+
+/// Whose turn it is to write to the file.
+struct Turns {
+    next: usize,
+    /// A thread failed, and may never take its turn.
+    stopped: bool,
+}
+
+struct Defer<F: Fn()>(F);
+
+impl<F: Fn()> Drop for Defer<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
 }
 
 /// A file in memory, for reading only.

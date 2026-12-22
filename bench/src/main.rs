@@ -63,6 +63,14 @@ unsafe extern "C" {
         out: *mut Sample,
     ) -> bool;
     fn simdjson_ondemand(buf: *const u8, len: usize, out: *mut Sample) -> bool;
+    /// Parses, then times writing the document. `write` gets the text.
+    fn simdjson_write(
+        buf: *const u8,
+        len: usize,
+        runs: usize,
+        seconds: *mut f64,
+        write: extern "C" fn(*const u8, usize),
+    ) -> bool;
     fn simdjson_padding() -> usize;
     fn simdjson_kernel() -> *const std::ffi::c_char;
 }
@@ -537,6 +545,80 @@ fn verify(file: &str) {
     );
 }
 
+/// Prints a digest of what a parser wrote.
+fn print_written(json: &[u8]) {
+    let mut sum = Sum::default();
+    walk_glider(glider::parse_bytes(json).unwrap().root(), &mut sum);
+    print!("{:>8.1} MB, digest {:?}", json.len() as f64 / 1e6, sum);
+}
+
+/// Times writing a document that is already parsed, and freeing the text.
+/// The first run is not counted. Each parser writes what it parsed itself.
+fn write(file: &str) {
+    const RUNS: usize = 9;
+    let mut padded = std::fs::read(file).unwrap();
+    let len = padded.len();
+    padded.resize(len + unsafe { simdjson_padding() }, b' ');
+    let bytes = &padded[..len];
+    println!("\n{}", file.rsplit('/').next().unwrap());
+
+    fn report(name: &str, write: impl Fn() -> Vec<u8>) {
+        print!("{name:<16}");
+        print_written(&write());
+        let times = (0..RUNS).map(|_| {
+            let start = Instant::now();
+            drop(black_box(write()));
+            start.elapsed().as_secs_f64()
+        });
+        let [lo, mid, hi] = spread(times.collect());
+        println!("  {mid:>8.2} ms ({lo:.2}-{hi:.2})");
+    }
+    {
+        let doc = glider::parse_bytes(bytes).unwrap();
+        for threads in [1, 10] {
+            let write = || doc.root().to_json(threads).into_bytes();
+            report(&format!("glider-{threads}"), write);
+        }
+        let path = std::env::temp_dir().join(format!("glider-bench-{}", std::process::id()));
+        let to_file = |write: &dyn Fn()| {
+            let times = (0..RUNS).map(|_| {
+                let _ = std::fs::remove_file(&path);
+                let start = Instant::now();
+                write();
+                start.elapsed().as_secs_f64()
+            });
+            let [lo, mid, hi] = spread(times.collect());
+            println!("  {mid:>8.2} ms ({lo:.2}-{hi:.2})");
+        };
+        print!("to a file: write_file");
+        to_file(&|| glider::write_file(&path, doc.root(), 10).unwrap());
+        print!("to a file: to_json, then fs::write");
+        to_file(&|| std::fs::write(&path, doc.root().to_json(10)).unwrap());
+        let _ = std::fs::remove_file(&path);
+    }
+    {
+        let tree: sonic_rs::Value = sonic_rs::from_slice(bytes).unwrap();
+        report("sonic-rs", || sonic_rs::to_vec(&tree).unwrap());
+    }
+    {
+        let tree: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        report("serde_json", || serde_json::to_vec(&tree).unwrap());
+    }
+    extern "C" fn written(json: *const u8, len: usize) {
+        // SAFETY: the C++ side passes a string that lives through the call.
+        print_written(unsafe { std::slice::from_raw_parts(json, len) });
+    }
+    use std::io::Write;
+    print!("{:<16}", "simdjson-dom");
+    std::io::stdout().flush().unwrap();
+    let mut times = vec![0.0; RUNS];
+    // SAFETY: `padded` has the padding, and `times` has room for every run.
+    let ok = unsafe { simdjson_write(padded.as_ptr(), len, RUNS, times.as_mut_ptr(), written) };
+    assert!(ok, "simdjson failed");
+    let [lo, mid, hi] = spread(times);
+    println!("  {mid:>8.2} ms ({lo:.2}-{hi:.2})");
+}
+
 /// The 10th, 50th and 90th percentiles, in milliseconds.
 fn spread(mut v: Vec<f64>) -> [f64; 3] {
     v.sort_by(f64::total_cmp);
@@ -562,6 +644,7 @@ fn main() {
         [flag, file, keys @ ..] if flag == "--serde-stream" => return serde_stream(file, keys),
         [flag, file] if flag == "--verify" => return verify(file),
         [flag, file] if flag == "--many" => return many(file),
+        [flag, files @ ..] if flag == "--write" => return files.iter().for_each(|f| write(f)),
         _ => {}
     }
     let files = if args.is_empty() {

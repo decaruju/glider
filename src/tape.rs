@@ -118,8 +118,8 @@ impl Tape {
 pub struct Document<'a> {
     pub(crate) texts: Texts<'a>,
     pub(crate) tapes: Vec<Tape>,
-    /// Containers that span blocks, in document order, and the places inside
-    /// them where a child starts at or after the start of a block.
+    /// All containers that span blocks, in document order, and the places
+    /// inside them where a child starts at or after the start of a block.
     pub(crate) spans: Vec<(Cursor, Vec<Cursor>)>,
 }
 
@@ -159,7 +159,7 @@ impl Document<'_> {
         Children::new(self, place(range.start), place(range.end)).for_each(f);
     }
 
-    fn words(&self, block: usize) -> &[u64] {
+    pub(crate) fn words(&self, block: usize) -> &[u64] {
         &self.tapes[block].words
     }
 
@@ -212,13 +212,89 @@ impl<'d> Value<'d> {
     }
 }
 
+/// One value as it is on a tape.
 #[derive(Clone, Copy)]
-struct Children<'d> {
-    doc: &'d Document<'d>,
+pub(crate) enum Word {
+    Null,
+    Bool(bool),
+    Int(i64),
+    UInt(u64),
+    Float(f64),
+    Decimal {
+        negative: bool,
+        digits: u64,
+        places: usize,
+    },
+    /// In the input.
+    Plain {
+        start: usize,
+        len: usize,
+    },
+    /// In `Tape::unescaped`.
+    Unescaped {
+        start: usize,
+        len: usize,
+    },
+    /// How many blocks later the children end, and the index there.
+    Container(Kind, usize, usize),
+}
+
+impl Word {
+    /// The value at `at`, and how many words it takes, without its children.
+    #[inline(always)]
+    pub fn read(words: &[u64], at: usize) -> (Word, usize) {
+        let word = words[at];
+        let payload = word >> TAG_BITS;
+        let start = (payload >> LEN_BITS) as usize;
+        let len = (payload & ((1 << LEN_BITS) - 1)) as usize;
+        let second = || words[at + 1];
+        match word & ((1 << TAG_BITS) - 1) {
+            NULL => (Word::Null, 1),
+            FALSE => (Word::Bool(false), 1),
+            TRUE => (Word::Bool(true), 1),
+            INT => (Word::Int(word as i64 >> TAG_BITS), 1),
+            BIG_INT => (Word::Int(second() as i64), 2),
+            UINT => (Word::UInt(second()), 2),
+            FLOAT => (Word::Float(f64::from_bits(second())), 2),
+            DECIMAL => {
+                let word = Word::Decimal {
+                    negative: payload & 1 == 1,
+                    digits: second(),
+                    places: (payload >> 1) as usize,
+                };
+                (word, 2)
+            }
+            PLAIN => (Word::Plain { start, len }, 1),
+            UNESCAPED => (Word::Unescaped { start, len }, 1),
+            tag @ (LONG_PLAIN | LONG_UNESCAPED) => {
+                let (start, len) = (payload as usize, second() as usize);
+                if tag == LONG_PLAIN {
+                    (Word::Plain { start, len }, 2)
+                } else {
+                    (Word::Unescaped { start, len }, 2)
+                }
+            }
+            tag => {
+                let kind = if tag == ARRAY {
+                    Kind::Array
+                } else {
+                    Kind::Object
+                };
+                let blocks = (payload >> END_BITS) as usize;
+                let end = (payload & ((1 << END_BITS) - 1)) as usize;
+                (Word::Container(kind, blocks, end), 1)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Children<'d> {
+    pub doc: &'d Document<'d>,
     /// The tape of the block that `at` is in.
     words: &'d [u64],
-    at: Cursor,
-    end: Cursor,
+    pub at: Cursor,
+    pub end: Cursor,
 }
 
 impl<'d> Iterator for Children<'d> {
@@ -245,80 +321,58 @@ impl<'d> Children<'d> {
     }
 
     #[cold]
-    fn next_block(&mut self) -> u64 {
+    fn next_block(&mut self) {
         self.at = Cursor {
             block: self.at.block + 1,
             at: 0,
         };
         self.words = self.doc.words(self.at.block);
-        self.words[0]
     }
 
     /// Reads the value at `at`, and moves to the one after it.
     #[inline]
     fn read(&mut self) -> Value<'d> {
-        let word = match self.words.get(self.at.at) {
-            Some(word) => *word,
+        if self.at.at == self.words.len() {
             // Every block has at least one word.
-            None => self.next_block(),
-        };
-        self.at.at += 1;
-        let payload = word >> TAG_BITS;
-        let short = || {
-            let start = (payload >> LEN_BITS) as usize;
-            start..start + (payload & ((1 << LEN_BITS) - 1)) as usize
-        };
-        match word & ((1 << TAG_BITS) - 1) {
-            NULL => Value::Null,
-            FALSE => Value::Bool(false),
-            TRUE => Value::Bool(true),
-            INT => Value::Int(word as i64 >> TAG_BITS),
-            BIG_INT => Value::Int(self.second() as i64),
-            UINT => Value::UInt(self.second()),
-            FLOAT => Value::Float(f64::from_bits(self.second())),
-            DECIMAL => {
-                let value = crate::number::decimal(self.second(), (payload >> 1) as usize)
-                    .expect("at most 27 places");
-                Value::Float(if payload & 1 == 1 { -value } else { value })
+            self.next_block();
+        }
+        let (word, len) = Word::read(self.words, self.at.at);
+        self.at.at += len;
+        let block = self.at.block;
+        match word {
+            Word::Null => Value::Null,
+            Word::Bool(b) => Value::Bool(b),
+            Word::Int(n) => Value::Int(n),
+            Word::UInt(n) => Value::UInt(n),
+            Word::Float(n) => Value::Float(n),
+            Word::Decimal {
+                negative,
+                digits,
+                places,
+            } => {
+                let value = crate::number::decimal(digits, places).expect("at most 27 places");
+                Value::Float(if negative { -value } else { value })
             }
-            PLAIN => Value::String(&self.doc.text(self.at.block)[short()]),
-            UNESCAPED => Value::String(&self.doc.tapes[self.at.block].unescaped[short()]),
-            tag @ (LONG_PLAIN | LONG_UNESCAPED) => {
-                let start = payload as usize;
-                let range = start..start + self.second() as usize;
-                let block = self.at.block;
-                let from = if tag == LONG_PLAIN {
-                    self.doc.text(block)
-                } else {
-                    &self.doc.tapes[block].unescaped
-                };
-                Value::String(&from[range])
+            Word::Plain { start, len } => Value::String(&self.doc.text(block)[start..start + len]),
+            Word::Unescaped { start, len } => {
+                Value::String(&self.doc.tapes[block].unescaped[start..start + len])
             }
-            tag => {
-                let blocks = (payload >> END_BITS) as usize;
+            Word::Container(kind, blocks, end) => {
                 let end = Cursor {
-                    block: self.at.block + blocks,
-                    at: (payload & ((1 << END_BITS) - 1)) as usize,
+                    block: block + blocks,
+                    at: end,
                 };
                 let children = Children { end, ..*self };
                 self.at = end;
                 if blocks > 0 {
                     self.words = self.doc.words(end.block);
                 }
-                if tag == ARRAY {
-                    Value::Array(Array(children))
-                } else {
-                    Value::Object(Object(children))
+                match kind {
+                    Kind::Array => Value::Array(Array(children)),
+                    Kind::Object => Value::Object(Object(children)),
                 }
             }
         }
-    }
-
-    #[inline]
-    fn second(&mut self) -> u64 {
-        let word = self.words[self.at.at];
-        self.at.at += 1;
-        word
     }
 
     /// Splits where blocks do. A part is never empty, unless the whole is.
@@ -345,7 +399,7 @@ impl<'d> Children<'d> {
 }
 
 #[derive(Clone, Copy)]
-pub struct Array<'d>(Children<'d>);
+pub struct Array<'d>(pub(crate) Children<'d>);
 
 impl<'d> Array<'d> {
     /// Where the elements are on the tape, if one block has them all.
@@ -375,7 +429,7 @@ impl<'d> Array<'d> {
 }
 
 #[derive(Clone, Copy)]
-pub struct Object<'d>(Children<'d>);
+pub struct Object<'d>(pub(crate) Children<'d>);
 
 impl<'d> Object<'d> {
     /// Members in document order, duplicates included.

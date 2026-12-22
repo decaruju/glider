@@ -17,6 +17,7 @@ mod block;
 #[cfg(unix)]
 mod file;
 mod index;
+mod json;
 mod number;
 mod split;
 #[cfg(unix)]
@@ -30,7 +31,9 @@ use std::thread;
 
 use block::Partial;
 #[cfg(unix)]
-pub use file::{FileError, parse_file, parse_file_mapped};
+pub use file::{FileError, parse_file, parse_file_mapped, write_file};
+#[doc(hidden)]
+pub use json::{join, json_parts, write_float, write_string};
 use split::Cut;
 #[cfg(unix)]
 pub use stream::for_each;
@@ -281,9 +284,7 @@ impl Stitcher {
             if closed.splits.last() == Some(&end) {
                 closed.splits.pop();
             }
-            if !closed.splits.is_empty() {
-                self.spans.push((closed.at, closed.splits));
-            }
+            self.spans.push((closed.at, closed.splits));
             if let Some(around) = self.open.last_mut() {
                 around.split(end);
             }

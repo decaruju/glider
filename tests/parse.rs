@@ -359,3 +359,92 @@ fn escapes_match_serde() {
         check(&format!("{}[\"{run}", " ".repeat(shift)));
     }
 }
+
+/// Writing gives the text without spaces, wherever the blocks are.
+#[test]
+fn write_split_anywhere() {
+    let docs = [
+        r#"[{"a":1},{"key":"value"},{"a":1},{"k":[1,2,{"z":null}]}]"#,
+        r#"{"a":{"b":{"c":[1,[2,[3,[4,5],6],7],8]},"d":true},"e":[],"f":{},"g":[{},[]]}"#,
+        r#"["\", \"","a\\",",","{\"a\": 1}, {","[1,2]","é,😀","\b\f\n\r\t\u0001\u001f",""]"#,
+        "[0,-0.0,-1,12.50,0.05,-0.001,1.0,0.0,9223372036854775807,18446744073709551615,1e300,1e-7]",
+        r#"{"a":1,"a":2,"":3}"#,
+        "[[[[1,[2,3]]]],[[4,[5,[6,7]]]]]",
+        "[]",
+        "{}",
+        r#""just, \"a\", string""#,
+        "42",
+        "-1.5",
+        "null",
+    ];
+    fn check_below(value: Value) {
+        let json = value.to_json(2);
+        assert_eq!(parse_sequential(&json).unwrap().root(), value, "{json}");
+        match value {
+            Value::Array(a) => {
+                a.iter().for_each(check_below);
+                // A part is written as a whole array.
+                for part in a.parts() {
+                    let items: Vec<String> = part.iter().map(|v| v.to_json(1)).collect();
+                    let json = Value::Array(part).to_json(1);
+                    let json = parse_sequential(&json).unwrap();
+                    let items = format!("[{}]", items.join(","));
+                    assert_eq!(json, parse_sequential(&items).unwrap());
+                }
+            }
+            Value::Object(o) => {
+                o.iter().for_each(|(_, v)| check_below(v));
+                for part in o.parts() {
+                    let json = Value::Object(part).to_json(1);
+                    let json = parse_sequential(&json).unwrap();
+                    assert_eq!(json.root(), Value::Object(part));
+                }
+            }
+            _ => {}
+        }
+    }
+    let path = std::env::temp_dir().join(format!("glider-write-{}", std::process::id()));
+    for text in docs {
+        for a in 0..=text.len() {
+            for b in a..=text.len() {
+                if !text.is_char_boundary(a) || !text.is_char_boundary(b) {
+                    continue;
+                }
+                let doc = parse_blocks(text, &[a, b], 1).unwrap();
+                assert_eq!(doc.root().to_json(3), text, "split at {a}, {b}");
+                check_below(doc.root());
+            }
+        }
+        #[cfg(unix)]
+        {
+            let doc = parse_blocks(text, &[text.len() / 3, text.len() / 2], 1).unwrap();
+            glider::write_file(&path, doc.root(), 3).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(Value::Float(f64::NAN).to_json(1), "null");
+}
+
+#[test]
+fn write_on_threads() {
+    let mut text = String::from("{\"list\":[");
+    for i in 0..60_000 {
+        text += &format!(r#"{{"id":{i},"x":-{i}.250,"s":"é \"{i}\"","n":[[],[{i},null]]}},"#);
+    }
+    text += "true]}";
+    let doc = parse_with_threads(&text, 8).unwrap();
+    assert!(doc.block_count() > 8);
+    for threads in [0, 1, 3, 8] {
+        assert!(doc.root().to_json(threads) == text, "{threads} threads");
+    }
+    #[cfg(unix)]
+    {
+        let path = std::env::temp_dir().join(format!("glider-threads-{}", std::process::id()));
+        glider::write_file(&path, doc.root(), 8).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap() == text);
+        // Fails without waiting forever.
+        std::fs::remove_file(&path).unwrap();
+        assert!(glider::write_file(&path.join("none"), doc.root(), 8).is_err());
+    }
+}

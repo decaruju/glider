@@ -101,6 +101,23 @@ extern "C" bool simdjson_ondemand(const uint8_t *buf, size_t len, Sample *out) t
   return true;
 } catch (const simdjson_error &) { return false; }
 
+// Times writing the document and freeing the text, after one run that is not timed.
+extern "C" bool simdjson_write(const uint8_t *buf, size_t len, size_t runs, double *seconds,
+                               void (*write)(const uint8_t *, size_t)) try {
+  dom::parser parser;
+  dom::element root = parser.parse(buf, len, false);
+  {
+    std::string first = simdjson::minify(root);
+    write(reinterpret_cast<const uint8_t *>(first.data()), first.size());
+  }
+  for (size_t i = 0; i < runs; i++) {
+    auto start = Clock::now();
+    { std::string json = simdjson::minify(root); }
+    seconds[i] = since(start);
+  }
+  return true;
+} catch (const simdjson_error &) { return false; }
+
 extern "C" size_t simdjson_padding() { return SIMDJSON_PADDING; }
 extern "C" const char *simdjson_kernel() {
   static std::string name = get_active_implementation()->name();
