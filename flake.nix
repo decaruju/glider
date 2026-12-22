@@ -45,6 +45,7 @@
               targets = pkgs.lib.optional pkgs.stdenv.hostPlatform.isDarwin "x86_64-apple-darwin";
             })
             pkgs.python3
+            pkgs.maturin
           ];
         };
       });

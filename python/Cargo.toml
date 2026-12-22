@@ -1,0 +1,21 @@
+[package]
+name = "glider-python"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[lib]
+name = "glider"
+crate-type = ["cdylib"]
+
+[dependencies]
+# Under another name, since the Python module is called glider too.
+glider-core = { package = "glider", path = ".." }
+pyo3 = "0.30"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
