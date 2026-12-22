@@ -1,0 +1,23 @@
+[package]
+name = "glider"
+version = "0.1.0"
+edition = "2024"
+description = "Parses one large JSON document on many threads by merging partial trees"
+license = "MIT"
+readme = "README.md"
+
+[dependencies]
+simdutf8 = { version = "0.1.5", features = ["aarch64_neon"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+mimalloc = "0.1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
+simd-json = "0.17"
+
+[profile.release]
+debug = 1
+lto = "fat"
+codegen-units = 1

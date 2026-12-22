@@ -1,0 +1,29 @@
+[package]
+name = "bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+glider = { path = ".." }
+libc = "0.2"
+mimalloc = "0.1"
+serde = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
+simd-json = "0.19"
+sonic-rs = "0.5.12"
+flexon = "=0.4.8" # 0.4.9 does not compile on stable Rust.
+jiter = "0.21"
+
+# Its assembly for x86 only builds on Linux.
+[target.'cfg(not(all(target_arch = "x86_64", target_vendor = "apple")))'.dependencies]
+asmjson = "0.2.6"
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
